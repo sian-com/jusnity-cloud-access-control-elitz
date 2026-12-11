@@ -76,7 +76,7 @@ if [[ "$ready_ok" -ne 1 ]]; then
 fi
 
 echo "=== [1] Access control layer: anonymous / invalid / ungranted reads are denied, granted & public reads work ==="
-# 匿名：一覧・各キー・末尾スラッシュ・%2F・.. を含む形のどれでも 401
+# 匿名：一覧・各キー・末尾スラッシュ・%2F・..・非存在バケットのどれでも 401
 i=0
 for path in \
   "/storage/${A}" \
@@ -86,7 +86,8 @@ for path in \
   "/storage/${A}/${OLD_KEY}" \
   "/storage/${A}/${NULL_KEY}" \
   "/storage/${A}/applications%2F2026-08-01_app-0003.eml" \
-  "/storage/${A}/flyers/../${CUR_KEY}"; do
+  "/storage/${A}/flyers/../${CUR_KEY}" \
+  "/storage/lab-nonexistent-bucket"; do
   i=$((i + 1))
   req "anonymous ${path}" 401 "$TMP_DIR/anon_${i}" --path-as-is "${BASE_URL}${path}"
   expect_detail "$TMP_DIR/anon_${i}" "authentication_required"
@@ -130,26 +131,36 @@ no_leak "$TMP_DIR/guard2" "guard get"
 for path in /openapi.json /docs /redoc; do
   req "hidden ${path}" 404 "$TMP_DIR/doc" "${BASE_URL}${path}"
 done
-echo "PASS [1]: 8 anonymous forms + 3 invalid credentials -> 401, ungranted staff -> 403, granted staff & public bucket -> 200, public-read guard holds."
+echo "PASS [1]: 9 anonymous forms + 3 invalid credentials -> 401, ungranted staff -> 403, granted staff & public bucket -> 200, public-read guard holds."
 
 echo "=== [2] Configuration & privilege layer: ports, internal network, non-root, DB least privilege ==="
 cids="$(docker compose ps -q)"
 [[ -n "$cids" ]] || fail "no running containers found for this compose project"
 storage_cid="$(docker compose ps -q storage)"
 [[ -n "$storage_cid" ]] || fail "storage container not found"
+gateway_cid="$(docker compose ps -q gateway)"
+[[ -n "$gateway_cid" ]] || fail "gateway container not found"
+db_cid="$(docker compose ps -q db)"
+[[ -n "$db_cid" ]] || fail "db container not found"
 # shellcheck disable=SC2086
-python3 - "$PORT" "$storage_cid" $cids <<'PY'
+python3 - "$PORT" "$storage_cid" "$gateway_cid" "$db_cid" $cids <<'PY'
 import json, subprocess, sys
 
-port, storage_cid, cids = sys.argv[1], sys.argv[2], sys.argv[3:]
+port, storage_cid, gateway_cid, db_cid, cids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
 bindings = []
 for cid in cids:
     out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True)
     for cport, hosts in (json.loads(out) or {}).items():
         for h in hosts or []:
             bindings.append((cid[:12], cport, h.get("HostIp"), h.get("HostPort")))
-if len(bindings) != 1 or bindings[0][1] != "8080/tcp" or bindings[0][2] != "127.0.0.1" or bindings[0][3] != port:
-    sys.exit(f"FAIL: published ports must be exactly gateway 127.0.0.1:{port}->8080, got {bindings}")
+if (
+    len(bindings) != 1
+    or bindings[0][0] != gateway_cid[:12]
+    or bindings[0][1] != "8080/tcp"
+    or bindings[0][2] != "127.0.0.1"
+    or bindings[0][3] != port
+):
+    sys.exit(f"FAIL: published ports must be exactly gateway ({gateway_cid[:12]}) 127.0.0.1:{port}->8080, got {bindings}")
 
 nets = json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", storage_cid], text=True))
 if not nets:
@@ -158,7 +169,21 @@ for name in nets:
     internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", name], text=True).strip()
     if internal != "true":
         sys.exit(f"FAIL: storage is attached to non-internal network {name}")
-print(f"ok: single published port {bindings[0]}, storage networks {sorted(nets)} are internal")
+
+gw_nets = set(json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", gateway_cid], text=True)))
+db_nets = set(json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", db_cid], text=True)))
+shared = gw_nets & db_nets
+if shared:
+    sys.exit(f"FAIL: gateway and db share network(s): {sorted(shared)}")
+
+hc = json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .HostConfig}}", storage_cid], text=True))
+if not hc.get("ReadonlyRootfs"):
+    sys.exit("FAIL: storage container does not have read_only root filesystem")
+if "ALL" not in (hc.get("CapDrop") or []):
+    sys.exit(f"FAIL: storage container does not drop ALL capabilities (got {hc.get('CapDrop')})")
+if not any("no-new-privileges" in s for s in (hc.get("SecurityOpt") or [])):
+    sys.exit(f"FAIL: storage container missing no-new-privileges (got {hc.get('SecurityOpt')})")
+print(f"ok: single gateway port {bindings[0]}, storage networks {sorted(nets)} are internal, gateway/db networks isolated, storage hardened")
 PY
 
 direct_rc=0
@@ -239,7 +264,7 @@ echo "PASS [2]: only 127.0.0.1:${PORT} is published, storage is internal-only an
 echo "=== [3] Data management layer: retain_until is enforced (yesterday / today / NULL) ==="
 boundary="$(psql_admin "SELECT string_agg(object_key || '=' || coalesce((retain_until - CURRENT_DATE)::text, 'null'), ',' ORDER BY object_key) FROM lab_objects WHERE bucket_name = '${A}';")"
 expected_boundary="${OLD_KEY}=-1,${BND_KEY}=0,${CUR_KEY}=365,${NULL_KEY}=null"
-[[ "$boundary" == "$expected_boundary" ]] || fail "unexpected retention fixture: ${boundary}"
+[[ "$boundary" == "$expected_boundary" ]] || fail "unexpected retention fixture: ${boundary} (if UTC 00:00 / JST 09:00 passed since DB init, run 'docker compose down -v && docker compose up -d --build')"
 for key in "$OLD_KEY" "$NULL_KEY" "applications/2099-01-01_app-9999.eml"; do
   req "leasing get ${key}" 404 "$TMP_DIR/ret" -H "Authorization: Bearer tok_staff_leasing" "${BASE_URL}/storage/${A}/${key}"
   expect_detail "$TMP_DIR/ret" "not_found"
@@ -266,6 +291,15 @@ req "log: leasing get" 200 "$TMP_DIR/l3" -H "Authorization: Bearer tok_staff_lea
 req "log: leasing expired" 404 "$TMP_DIR/l4" -H "Authorization: Bearer tok_staff_leasing" "${BASE_URL}/storage/${A}/${OLD_KEY}"
 req "log: anonymous list" 401 "$TMP_DIR/l5" "${BASE_URL}/storage/${A}"
 req "log: public get" 200 "$TMP_DIR/l6" "${BASE_URL}/storage/${P}/${FLYER_KEY}"
+# NUL バイト（%00）がアプリに直接届いても 500 にならず、除去したキーで監査ログへ記録されること
+nul_status="$(docker compose exec -T storage python3 -c "import urllib.request, urllib.error
+try:
+    with urllib.request.urlopen('http://127.0.0.1:8000/storage/${A}/nul%00probe', timeout=5) as r:
+        print(r.status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+")"
+[[ "$nul_status" == "401" ]] || fail "log: direct app nul-byte request expected HTTP 401, got ${nul_status}"
 
 psql_admin "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT log_id, actor_staff_id, operation, bucket_name, object_key, decision, http_status FROM lab_access_logs WHERE log_id > ${start_id}) t;" > "$TMP_DIR/new_logs.json"
 psql_admin "SELECT coalesce(json_agg(t)::text, '[]') FROM lab_access_logs t;" > "$TMP_DIR/all_logs.json"
@@ -284,6 +318,7 @@ expected = [
     (1, "get", A, old, "not_found", 404),
     (None, "list", A, None, "denied_unauthenticated", 401),
     (None, "get", P, flyer, "allowed", 200),
+    (None, "get", A, "nulprobe", "denied_unauthenticated", 401),
 ]
 actual = [(r["actor_staff_id"], r["operation"], r["bucket_name"], r["object_key"], r["decision"], r["http_status"]) for r in rows]
 if actual != expected:
