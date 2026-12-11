@@ -1,8 +1,8 @@
 -- 教材用の架空データのみ。実在の人物・会社・サービスとは関係ありません。
 -- 小さな「オブジェクトストレージ風 API」のメタデータと中身を PostgreSQL に置く。
 
--- 設定ミス：アプリ接続ロールが SUPERUSER（何でも読める・消せる）
-CREATE ROLE lab_storage_app LOGIN SUPERUSER PASSWORD 'lab_storage_demo_pass';
+-- 修正：アプリ接続ロールは SUPERUSER にしない（権限はファイル末尾で表・列・操作ごとに与える）
+CREATE ROLE lab_storage_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'lab_storage_demo_pass';
 
 CREATE TABLE lab_buckets (
     bucket_name          TEXT PRIMARY KEY,
@@ -38,7 +38,7 @@ CREATE TABLE lab_objects (
     UNIQUE (bucket_name, object_key)
 );
 
--- アクセス記録（main のアプリは何も書き込まない）
+-- アクセス記録（アプリは追記だけできる）
 CREATE TABLE lab_access_logs (
     log_id         BIGSERIAL PRIMARY KEY,
     logged_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -56,9 +56,9 @@ CREATE TABLE lab_admin_secrets (
     secret_value  TEXT NOT NULL
 );
 
--- 設定ミス：入居申込メールのバケットが public-read のまま（匿名で一覧・取得できる）
+-- 修正：入居申込メールのバケットは private（認証＋閲覧権限が必要）
 INSERT INTO lab_buckets (bucket_name, acl, holds_personal_data, description) VALUES
-    ('lab-applicant-mail', 'public-read', TRUE,  '入居申込者とのメールを保管するバケット（架空）'),
+    ('lab-applicant-mail', 'private',     TRUE,  '入居申込者とのメールを保管するバケット（架空）'),
     ('lab-public-assets',  'public-read', FALSE, '物件チラシなど公開してよい資料のバケット（架空）');
 
 INSERT INTO lab_staff (staff_id, display_name, department, api_token) VALUES
@@ -123,3 +123,18 @@ Subject: 内見後の入居申込（サンプルテラス404号室）
 
 INSERT INTO lab_admin_secrets (secret_name, secret_value) VALUES
     ('storage_root_credential', 'demo-root-credential-not-real');
+
+-- 修正：最小権限（表・列・操作の単位）
+REVOKE ALL ON DATABASE lab_storage FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_storage TO lab_storage_app;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_storage_app;
+
+GRANT SELECT (bucket_name, acl, holds_personal_data) ON lab_buckets TO lab_storage_app;
+GRANT SELECT (staff_id, api_token, is_active) ON lab_staff TO lab_storage_app;
+GRANT SELECT ON lab_bucket_grants TO lab_storage_app;
+GRANT SELECT (bucket_name, object_key, content_type, body, received_on, retain_until) ON lab_objects TO lab_storage_app;
+-- アクセス記録は追記だけ（読み出し・書き換え・削除はできない）
+GRANT INSERT (actor_staff_id, operation, bucket_name, object_key, decision, http_status) ON lab_access_logs TO lab_storage_app;
+GRANT USAGE ON SEQUENCE lab_access_logs_log_id_seq TO lab_storage_app;
+-- lab_admin_secrets には何も与えない

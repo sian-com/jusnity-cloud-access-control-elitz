@@ -1,4 +1,4 @@
-name: jusnity-lab-d142-main
+name: jusnity-lab-d142-solution
 
 services:
   db:
@@ -9,12 +9,15 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_storage"]
       interval: 2s
       timeout: 3s
       retries: 20
 
+  # 修正：直通ポートを閉じ、外へ出られない内部ネットワーク（backend）だけにつなぐ
   storage:
     build: ./app
     environment:
@@ -22,10 +25,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：ゲートウェイを経由しないストレージ API の直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-23481}:8000"
+    expose:
+      - "8000"
+    networks:
+      - backend
 
+  # 入口はゲートウェイだけ（ホストの 127.0.0.1 にだけ出す）
   gateway:
     image: nginx:1.27-alpine
     volumes:
@@ -34,3 +39,11 @@ services:
       - storage
     ports:
       - "127.0.0.1:${LAB_PORT:-23480}:8080"
+    networks:
+      - frontend
+      - backend
+
+networks:
+  frontend:
+  backend:
+    internal: true
