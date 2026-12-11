@@ -54,6 +54,7 @@
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'` で確認）
 - **コマンド**：`curl`、`bash`、`python3`、`grep`
 - **ポート変更**：環境変数 `LAB_PORT`（既定 `23480`）と `LAB_DIRECT_PORT`（既定 `23481`、`main` のみ）で変えられます（`.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に渡してください）。
+- **日付跨ぎ時の再初期化**：テストデータの保管期限（`retain_until`）は DB 初期化時の PostgreSQL の日付（UTC 基準の `CURRENT_DATE`）で作成されます。UTC 0:00（日本時間 09:00）をまたいでボリュームを継続利用すると境界日付がずれるため、`docker compose down -v` でボリュームを削除してから再起動してください。
 - スクリプトは起動を最大30秒待ち、応答の `service` が `jusnity-lab-d142-storage` でなければ（同じポートで別のサービスが動いていれば）終了コード 1 で止まります。
 
 ## 演習の手順
